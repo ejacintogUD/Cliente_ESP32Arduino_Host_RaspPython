@@ -83,7 +83,7 @@ void tcpTask(void* pvParameters) {
           Serial.print("[TCP] Recibido: "); Serial.println(line);
         }
       }
-
+      // Envia el ping mas un contador (Variable a enviar), carga util del Socket  
       unsigned long now = millis();
       if (now - lastSend > SEND_INTERVAL_MS) {
         lastSend = now;
