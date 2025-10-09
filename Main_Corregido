@@ -1,0 +1,126 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/event_groups.h>
+
+// ======= CONFIGURACION =======
+const char* WIFI_SSID = "EDWAR502";
+const char* WIFI_PASSWORD = "Fibixo8374";
+const char* SERVER_HOST = "192.168.2.23"; // Cambia por tu servidor
+const uint16_t SERVER_PORT = 12345;
+const TickType_t WIFI_TASK_DELAY = pdMS_TO_TICKS(1000);
+const TickType_t TCP_TASK_DELAY = pdMS_TO_TICKS(500);
+const unsigned long SEND_INTERVAL_MS = 10000; // 10s
+// ==============================
+
+// Event group para sincronizar conexión WiFi
+static EventGroupHandle_t wifi_event_group;
+const int WIFI_CONNECTED_BIT = BIT0;
+
+static WiFiClient client;
+
+// Tarea: asegurar conexión WiFi
+void wifiTask(void* pvParameters) {
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.printf("[WiFi] Conectando a '%s'...\n", WIFI_SSID);
+      delay(3000);
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      unsigned long start = millis();
+      while (WiFi.status() != WL_CONNECTED) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        Serial.print('.');
+        if (millis() - start > 15000) {
+          Serial.println("\n[WiFi] Reintentando conexión...\n");
+          WiFi.disconnect();
+          WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+          start = millis();
+        }
+      }
+      Serial.println();
+      Serial.print("[WiFi] Conectado. IP: "); Serial.println(WiFi.localIP());
+      xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
+    }
+    vTaskDelay(WIFI_TASK_DELAY);
+  }
+}
+
+// Tarea: conectar y mandar pings al servidor
+void tcpTask(void* pvParameters) {
+  unsigned long lastSend = 0;
+  for (;;) {
+    // Esperar WiFi
+    xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+
+    // Diagnóstico de red antes de conectar
+    Serial.printf("[TCP] Intentando conectar a %s:%u\n", SERVER_HOST, SERVER_PORT);
+    long rssi = WiFi.RSSI();
+    Serial.printf("[TCP][diag] RSSI: %ld dBm\n", rssi);
+    IPAddress gw = WiFi.gatewayIP();
+    IPAddress mask = WiFi.subnetMask();
+    Serial.print("[TCP][diag] Gateway: "); Serial.println(gw);
+    Serial.print("[TCP][diag] Subnet: "); Serial.println(mask);
+
+    if (!client.connected()) {
+      if (client.connect(SERVER_HOST, SERVER_PORT)) {
+        Serial.println("[TCP] Conectado al servidor");
+      } else {
+        Serial.println("[TCP] Falla al conectar al servidor, reintentando en 5s...");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        continue;
+      }
+    }
+
+    // Si conectado, leer y enviar pings periódicos
+    if (client.connected()) {
+      // Leer datos entrantes (si los hay)
+      while (client.available()) {
+        String line = client.readStringUntil('\n');
+        line.trim();
+        if (line.length() > 0) {
+          Serial.print("[TCP] Recibido: "); Serial.println(line);
+        }
+      }
+
+      unsigned long now = millis();
+      if (now - lastSend > SEND_INTERVAL_MS) {
+        lastSend = now;
+        static int cnt = 0;
+        String msg = "ping " + String(cnt++);
+        client.println(msg);
+        Serial.print("[TCP] Enviado: "); Serial.println(msg);
+      }
+
+      // Si perdemos WiFi, cerrar
+      if (WiFi.status() != WL_CONNECTED) {
+        if (client.connected()) {
+          client.stop();
+          Serial.println("[TCP] Cliente detenido por pérdida de WiFi");
+        }
+        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+      }
+    }
+
+    vTaskDelay(TCP_TASK_DELAY);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("ESP32 WiFi TCP Client - iniciando...");
+
+  wifi_event_group = xEventGroupCreate();
+
+  // Crear tareas
+  xTaskCreatePinnedToCore(wifiTask, "wifiTask", 4096, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(tcpTask, "tcpTask", 8192, NULL, 1, NULL, 1);
+}
+
+void loop() {
+  // Las tareas FreeRTOS hacen el trabajo
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
